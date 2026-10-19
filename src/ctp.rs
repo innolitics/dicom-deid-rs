@@ -134,6 +134,9 @@ fn parse_anonymizer_xml(xml_text: &str) -> Result<ParsedAnonymizer, DeidError> {
     let mut keep_groups = Vec::new();
     let mut remove_private_tags = true;
     let mut remove_unspecified_elements = false;
+    // quick-xml accepts plain text as a document with no elements, which
+    // would translate to an empty recipe and silently skip de-identification.
+    let mut saw_script_element = false;
 
     let mut buf = Vec::new();
 
@@ -143,6 +146,7 @@ fn parse_anonymizer_xml(xml_text: &str) -> Result<ParsedAnonymizer, DeidError> {
                 let name_bytes = e.name();
                 let name = std::str::from_utf8(name_bytes.as_ref()).unwrap_or("");
                 match name {
+                    "script" => saw_script_element = true,
                     "p" => {
                         let param_name = attr_value(e, "t").unwrap_or_default();
                         if !param_name.is_empty() {
@@ -204,6 +208,12 @@ fn parse_anonymizer_xml(xml_text: &str) -> Result<ParsedAnonymizer, DeidError> {
             _ => {}
         }
         buf.clear();
+    }
+
+    if !saw_script_element {
+        return Err(DeidError::RecipeParse(
+            "anonymizer script has no <script> element".into(),
+        ));
     }
 
     Ok(ParsedAnonymizer {
@@ -1228,6 +1238,20 @@ mod tests {
         let result = parse_anonymizer_xml(xml).unwrap();
         assert_eq!(result.params["DATEINC"], "-3210");
         assert_eq!(result.params["UIDROOT"], "1.2.840");
+    }
+
+    /// Requirement r-7-1
+    #[test]
+    fn r7_1_rejects_text_without_script_element() {
+        let result = parse_anonymizer_xml("Tag PatinetSex not found in DICOM dictionary.");
+        assert!(matches!(result, Err(DeidError::RecipeParse(_))));
+    }
+
+    /// Requirement r-7-1
+    #[test]
+    fn r7_1_accepts_empty_script() {
+        let result = parse_anonymizer_xml("<script></script>").unwrap();
+        assert!(result.elements.is_empty());
     }
 
     #[test]
