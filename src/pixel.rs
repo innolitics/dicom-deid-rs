@@ -210,12 +210,23 @@ pub fn apply_pixel_mask(
         }
     }
 
-    // Frames are stored back to back. Walking the data itself, rather than
-    // trusting NumberOfFrames, means a wrong tag cannot leave frames unmasked.
-    for frame in pixel_data.chunks_mut(total_pixels * bytes_per_pixel) {
-        for (pixel, keep) in frame.chunks_mut(bytes_per_pixel).zip(&mask) {
+    // Planar color stores each frame as one full image per sample (RRR...
+    // GGG... BBB...) instead of interleaving the samples of each pixel.
+    let is_planar =
+        samples_per_pixel > 1 && read_u16_tag(obj, tags::PLANAR_CONFIGURATION).unwrap_or(0) == 1;
+    let bytes_per_element = if is_planar {
+        bytes_per_pixel / samples_per_pixel
+    } else {
+        bytes_per_pixel
+    };
+
+    // Frames (and planes) are stored back to back. Walking the data itself,
+    // rather than trusting NumberOfFrames, means a wrong tag cannot leave
+    // frames unmasked.
+    for image in pixel_data.chunks_mut(total_pixels * bytes_per_element) {
+        for (element, keep) in image.chunks_mut(bytes_per_element).zip(&mask) {
             if !keep {
-                pixel.fill(0);
+                element.fill(0);
             }
         }
     }
@@ -427,6 +438,45 @@ mod tests {
         }];
 
         assert!(apply_pixel_mask(&mut obj, &regions).is_err());
+    }
+
+    // -- r-4-1-2 -------------------------------------------------------------
+
+    /// Requirement r-4-1-2
+    #[test]
+    fn r4_1_2_mask_applies_to_every_color_plane() {
+        let (frames, cols, pixels_per_plane) = (2, 5, 20);
+        for bits_allocated in [8, 16] {
+            let mut obj = create_multiframe_obj(frames, bits_allocated, 3);
+            put_u16(&mut obj, tags::PLANAR_CONFIGURATION, VR::US, 1);
+            let regions = vec![CoordinateRegion {
+                xmin: 1,
+                ymin: 0,
+                xmax: 3,
+                ymax: 2,
+                keep: false,
+            }];
+
+            apply_pixel_mask(&mut obj, &regions).expect("should succeed");
+
+            let bytes = obj
+                .element(tags::PIXEL_DATA)
+                .unwrap()
+                .value()
+                .to_bytes()
+                .unwrap();
+            for (i, sample) in bytes.chunks((bits_allocated / 8) as usize).enumerate() {
+                let (plane, pixel) = (i / pixels_per_plane, i % pixels_per_plane);
+                let (row, col) = (pixel / cols, pixel % cols);
+                let masked = row < 2 && (1..3).contains(&col);
+                let expected = if masked { 0 } else { 255 };
+                assert!(
+                    sample.iter().all(|&b| b == expected),
+                    "{bits_allocated}-bit: plane {plane} pixel ({col},{row}) \
+                     should be {expected}, got {sample:?}"
+                );
+            }
+        }
     }
 
     // -- r-4-3 ---------------------------------------------------------------
