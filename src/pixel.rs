@@ -133,6 +133,65 @@ pub fn decompress_pixel_data(obj: &mut FileDicomObject<InMemDicomObject>) -> Res
     Ok(())
 }
 
+/// Whether uncompressed pixel data is stored with 4:2:2 chroma subsampling.
+///
+/// PhotometricInterpretation alone is not enough to tell: it is often left as
+/// `YBR_FULL_422` on images that were expanded to three full samples per pixel
+/// when they were decompressed. The size of the pixel data settles it, and data
+/// that fits neither layout is an error because a mask could be misplaced.
+fn is_subsampled_422(
+    obj: &InMemDicomObject,
+    total_pixels: usize,
+    data_len: usize,
+) -> Result<bool, DeidError> {
+    let is_labelled_422 = obj
+        .element(tags::PHOTOMETRIC_INTERPRETATION)
+        .ok()
+        .and_then(|e| e.value().to_str().ok())
+        .is_some_and(|pi| matches!(pi.trim(), "YBR_FULL_422" | "YBR_PARTIAL_422"));
+    if !is_labelled_422 {
+        return Ok(false);
+    }
+
+    let frames = obj
+        .element(tags::NUMBER_OF_FRAMES)
+        .ok()
+        .and_then(|e| e.value().to_int::<usize>().ok())
+        .unwrap_or(1);
+    let bytes_allocated = read_u16_tag(obj, tags::BITS_ALLOCATED)? as usize / 8;
+    let samples = frames * total_pixels * bytes_allocated;
+    // Pixel data is padded to an even length
+    let has_samples_per_pixel = |n: usize| data_len == (samples * n).next_multiple_of(2);
+    match (has_samples_per_pixel(2), has_samples_per_pixel(3)) {
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        _ => Err(DeidError::Dicom(format!(
+            "cannot mask YBR 4:2:2 image: {data_len} bytes of pixel data does not match \
+             {frames} frame(s) of {total_pixels} pixels"
+        ))),
+    }
+}
+
+/// Mask 8-bit 4:2:2 pixel data, in which each horizontal pair of pixels is
+/// stored as `Y1 Y2 Cb Cr`. The pair shares its color, so the color is cleared
+/// if either pixel is masked.
+fn mask_subsampled_422(pixel_data: &mut [u8], mask: &[bool]) {
+    const NEUTRAL_CHROMA: u8 = 128;
+    for frame in pixel_data.chunks_mut(mask.len() * 2) {
+        for (pair, keep) in frame.chunks_exact_mut(4).zip(mask.chunks_exact(2)) {
+            if !keep[0] {
+                pair[0] = 0;
+            }
+            if !keep[1] {
+                pair[1] = 0;
+            }
+            if !(keep[0] && keep[1]) {
+                pair[2..].fill(NEUTRAL_CHROMA);
+            }
+        }
+    }
+}
+
 /// Apply pixel masking to a DICOM object.
 ///
 /// Mask regions are filled with black pixels. Keep regions are excluded from
@@ -208,6 +267,22 @@ pub fn apply_pixel_mask(
                 mask[row * cols + col] = true;
             }
         }
+    }
+
+    if is_subsampled_422(obj, total_pixels, pixel_data.len())? {
+        if bits_allocated != 8 || !cols.is_multiple_of(2) {
+            return Err(DeidError::Dicom(format!(
+                "cannot mask 4:2:2 subsampled color with {cols} columns and \
+                 {bits_allocated} bits allocated"
+            )));
+        }
+        mask_subsampled_422(&mut pixel_data, &mask);
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            vr,
+            Value::Primitive(PrimitiveValue::U8(pixel_data.into())),
+        ));
+        return Ok(());
     }
 
     // Planar color stores each frame as one full image per sample (RRR...
@@ -477,6 +552,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -- r-4-1-3 -------------------------------------------------------------
+
+    /// Create a 4x4 YBR_FULL_422 object from raw pixel bytes.
+    fn create_ybr_422_obj(frames: usize, pixels: Vec<u8>) -> InMemDicomObject {
+        let mut obj = create_pixel_obj(4, 4);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, VR::US, 3);
+        put_u16(&mut obj, tags::PLANAR_CONFIGURATION, VR::US, 0);
+        put_str(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "YBR_FULL_422",
+        );
+        put_str(
+            &mut obj,
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            &frames.to_string(),
+        );
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            Value::Primitive(PrimitiveValue::U8(pixels.into())),
+        ));
+        obj
+    }
+
+    fn mask_top_left(obj: &mut InMemDicomObject, width: u32) -> Result<Vec<u8>, DeidError> {
+        let regions = vec![CoordinateRegion {
+            xmin: 0,
+            ymin: 0,
+            xmax: width,
+            ymax: 1,
+            keep: false,
+        }];
+        apply_pixel_mask(obj, &regions)?;
+        let elem = obj.element(tags::PIXEL_DATA).unwrap();
+        Ok(elem.value().to_bytes().unwrap().to_vec())
+    }
+
+    /// Requirement r-4-1-3: each pair of pixels is stored as Y1 Y2 Cb Cr.
+    #[test]
+    fn r4_1_3_mask_applies_to_subsampled_color() {
+        let mut obj = create_ybr_422_obj(2, vec![200; 2 * 32]);
+        let bytes = mask_top_left(&mut obj, 2).expect("should succeed");
+        for frame in bytes.chunks(32) {
+            assert_eq!(frame[..4], [0, 0, 128, 128]);
+            assert!(frame[4..].iter().all(|&b| b == 200));
+        }
+    }
+
+    /// Requirement r-4-1-3: color is shared by both pixels of a pair, so it is
+    /// cleared when either one is masked.
+    #[test]
+    fn r4_1_3_mask_clears_color_shared_with_masked_pixel() {
+        let mut obj = create_ybr_422_obj(1, vec![200; 32]);
+        let bytes = mask_top_left(&mut obj, 1).expect("should succeed");
+        assert_eq!(bytes[..4], [0, 200, 128, 128]);
+        assert!(bytes[4..].iter().all(|&b| b == 200));
+    }
+
+    /// Requirement r-4-1-3: files are often labelled YBR_FULL_422 even though
+    /// their pixels were expanded to three full samples when decompressed.
+    #[test]
+    fn r4_1_3_mask_handles_mislabelled_full_color() {
+        let mut obj = create_ybr_422_obj(2, vec![200; 2 * 48]);
+        let bytes = mask_top_left(&mut obj, 2).expect("should succeed");
+        for frame in bytes.chunks(48) {
+            assert!(frame[..6].iter().all(|&b| b == 0));
+            assert!(frame[6..].iter().all(|&b| b == 200));
+        }
+    }
+
+    /// Requirement r-4-1-1
+    #[test]
+    fn r4_1_3_mask_rejects_ambiguous_subsampled_layout() {
+        let mut obj = create_ybr_422_obj(2, vec![200; 40]);
+        assert!(mask_top_left(&mut obj, 2).is_err());
     }
 
     // -- r-4-3 ---------------------------------------------------------------

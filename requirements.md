@@ -64,6 +64,7 @@ r-4 Pixel-based De-identification
 r-4-1 The software must support pixel-based de-identification by masking over pixel areas
 r-4-1-1 Masks must be applied to every frame of a multi-frame image. An image that matches a masking filter but cannot be masked must be rejected with an error rather than output unmasked.
 r-4-1-2 Masks must cover the same pixel area in every color plane when samples are stored by plane (PlanarConfiguration = 1).
+r-4-1-3 Masks must be applied correctly to uncompressed YBR_FULL_422 images, whether their pixels are stored with 4:2:2 subsampled color or as three full samples per pixel.
 r-4-2 The software must support defining pixel areas to mask based on DICOM tags (e.g. overlay tags, burn-in tags, etc.)
 r-4-3 The software must support both raw coordinate format (xmin, ymin, xmax, ymax) and CTP coordinate format (x, y, width, height), converting CTP coordinates internally
 r-4-4 The software must support "keep" regions that are excluded from masking (inverse of mask regions)
