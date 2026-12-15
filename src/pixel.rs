@@ -178,7 +178,9 @@ fn is_subsampled_422(
 fn mask_subsampled_422(pixel_data: &mut [u8], mask: &[bool]) {
     const NEUTRAL_CHROMA: u8 = 128;
     for frame in pixel_data.chunks_mut(mask.len() * 2) {
-        for (pair, keep) in frame.chunks_exact_mut(4).zip(mask.chunks_exact(2)) {
+        let (pairs, _) = frame.as_chunks_mut::<4>();
+        let (keeps, _) = mask.as_chunks::<2>();
+        for (pair, keep) in pairs.iter_mut().zip(keeps) {
             if !keep[0] {
                 pair[0] = 0;
             }
