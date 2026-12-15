@@ -137,7 +137,8 @@ pub fn decompress_pixel_data(obj: &mut FileDicomObject<InMemDicomObject>) -> Res
 ///
 /// Mask regions are filled with black pixels. Keep regions are excluded from
 /// masking (inverse mask). When both mask and keep regions are provided, the
-/// effective mask is: mask_regions - keep_regions.
+/// effective mask is: mask_regions - keep_regions. The mask is applied to every
+/// frame of a multi-frame image.
 pub fn apply_pixel_mask(
     obj: &mut InMemDicomObject,
     regions: &[CoordinateRegion],
@@ -151,6 +152,13 @@ pub fn apply_pixel_mask(
     let bits_allocated = read_u16_tag(obj, tags::BITS_ALLOCATED)? as usize;
     let samples_per_pixel = read_u16_tag(obj, tags::SAMPLES_PER_PIXEL).unwrap_or(1) as usize;
     let bytes_per_pixel = (bits_allocated / 8) * samples_per_pixel;
+    let total_pixels = rows * cols;
+    if total_pixels * bytes_per_pixel == 0 {
+        return Err(DeidError::Dicom(format!(
+            "cannot mask a {cols}x{rows} image with {bits_allocated} bits allocated \
+             and {samples_per_pixel} samples per pixel"
+        )));
+    }
 
     let elem = obj
         .element(tags::PIXEL_DATA)
@@ -174,7 +182,6 @@ pub fn apply_pixel_mask(
     };
 
     // Build per-pixel mask: true = keep, false = zero out
-    let total_pixels = rows * cols;
     let mut mask = vec![true; total_pixels];
 
     // First pass: apply mask regions (keep=false)
@@ -203,13 +210,12 @@ pub fn apply_pixel_mask(
         }
     }
 
-    // Apply mask to pixel bytes
-    for (i, keep) in mask.iter().enumerate() {
-        if !keep {
-            let offset = i * bytes_per_pixel;
-            let end = (offset + bytes_per_pixel).min(pixel_data.len());
-            for byte in &mut pixel_data[offset..end] {
-                *byte = 0;
+    // Frames are stored back to back. Walking the data itself, rather than
+    // trusting NumberOfFrames, means a wrong tag cannot leave frames unmasked.
+    for frame in pixel_data.chunks_mut(total_pixels * bytes_per_pixel) {
+        for (pixel, keep) in frame.chunks_mut(bytes_per_pixel).zip(&mask) {
+            if !keep {
+                pixel.fill(0);
             }
         }
     }
@@ -312,6 +318,115 @@ mod tests {
         assert_eq!(bytes[5], 0, "masked pixel (1,1) should be black");
         // Row 2: all should remain 255
         assert_eq!(bytes[8], 255, "unmasked pixel (0,2) should remain white");
+    }
+
+    // -- r-4-1-1 -------------------------------------------------------------
+
+    /// Fill an object with `frames` frames of non-zero pixel data.
+    fn create_multiframe_obj(
+        frames: usize,
+        bits_allocated: u16,
+        samples_per_pixel: u16,
+    ) -> InMemDicomObject {
+        let (rows, cols) = (4u16, 5u16);
+        let mut obj = create_pixel_obj(rows, cols);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, VR::US, bits_allocated);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, VR::US, samples_per_pixel);
+        let bytes_per_pixel = (bits_allocated / 8 * samples_per_pixel) as usize;
+        let len = frames * rows as usize * cols as usize * bytes_per_pixel;
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            Value::Primitive(PrimitiveValue::U8(vec![255u8; len].into())),
+        ));
+        obj
+    }
+
+    /// Requirement r-4-1-1
+    #[test]
+    fn r4_1_1_mask_applies_to_every_frame() {
+        let regions = vec![
+            CoordinateRegion {
+                xmin: 0,
+                ymin: 0,
+                xmax: 3,
+                ymax: 2,
+                keep: false,
+            },
+            CoordinateRegion {
+                xmin: 0,
+                ymin: 0,
+                xmax: 1,
+                ymax: 1,
+                keep: true,
+            },
+        ];
+        let (frames, cols) = (3, 5);
+
+        for (bits_allocated, samples_per_pixel) in [(8, 1), (16, 1), (8, 3)] {
+            let mut obj = create_multiframe_obj(frames, bits_allocated, samples_per_pixel);
+            apply_pixel_mask(&mut obj, &regions).expect("should succeed");
+
+            let bytes = obj
+                .element(tags::PIXEL_DATA)
+                .unwrap()
+                .value()
+                .to_bytes()
+                .unwrap();
+            let bytes_per_pixel = (bits_allocated / 8 * samples_per_pixel) as usize;
+            for (i, pixel) in bytes.chunks(bytes_per_pixel).enumerate() {
+                let (frame, row, col) = (i / 20, i % 20 / cols, i % cols);
+                let masked = row < 2 && col < 3 && (row, col) != (0, 0);
+                let expected = if masked { 0 } else { 255 };
+                assert!(
+                    pixel.iter().all(|&b| b == expected),
+                    "{bits_allocated}-bit x{samples_per_pixel}: frame {frame} pixel ({col},{row}) \
+                     should be {expected}, got {pixel:?}"
+                );
+            }
+        }
+    }
+
+    /// Requirement r-4-1-1: NumberOfFrames may be wrong, so it must not limit
+    /// which frames are masked.
+    #[test]
+    fn r4_1_1_mask_ignores_incorrect_number_of_frames() {
+        let mut obj = create_multiframe_obj(3, 8, 1);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "1");
+        let regions = vec![CoordinateRegion {
+            xmin: 0,
+            ymin: 0,
+            xmax: 5,
+            ymax: 4,
+            keep: false,
+        }];
+
+        apply_pixel_mask(&mut obj, &regions).expect("should succeed");
+
+        let bytes = obj
+            .element(tags::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .to_bytes()
+            .unwrap();
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    /// Requirement r-4-1-1: an image that cannot be masked must be rejected
+    /// rather than returned with its pixels intact.
+    #[test]
+    fn r4_1_1_mask_rejects_sub_byte_pixels() {
+        let mut obj = create_multiframe_obj(1, 8, 1);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, VR::US, 1);
+        let regions = vec![CoordinateRegion {
+            xmin: 0,
+            ymin: 0,
+            xmax: 2,
+            ymax: 2,
+            keep: false,
+        }];
+
+        assert!(apply_pixel_mask(&mut obj, &regions).is_err());
     }
 
     // -- r-4-3 ---------------------------------------------------------------

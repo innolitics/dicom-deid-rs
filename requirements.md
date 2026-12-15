@@ -62,6 +62,7 @@ r-3-14-4 SourceApplicationEntityTitle (0002,0016), SendingApplicationEntityTitle
 
 r-4 Pixel-based De-identification
 r-4-1 The software must support pixel-based de-identification by masking over pixel areas
+r-4-1-1 Masks must be applied to every frame of a multi-frame image. An image that matches a masking filter but cannot be masked must be rejected with an error rather than output unmasked.
 r-4-2 The software must support defining pixel areas to mask based on DICOM tags (e.g. overlay tags, burn-in tags, etc.)
 r-4-3 The software must support both raw coordinate format (xmin, ymin, xmax, ymax) and CTP coordinate format (x, y, width, height), converting CTP coordinates internally
 r-4-4 The software must support "keep" regions that are excluded from masking (inverse of mask regions)
