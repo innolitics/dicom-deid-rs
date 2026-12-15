@@ -9,12 +9,12 @@ path = "src/main.rs"
 required-features = ["pipeline"]
 
 [dependencies]
-dicom-object = "0.9"
-dicom-core = "0.9"
-dicom-dictionary-std = "0.9"
-dicom-pixeldata = "0.9"
-dicom-encoding = "0.9"
-dicom-transfer-syntax-registry = "0.9"
+dicom-object = "0.10.1"
+dicom-core = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-pixeldata = "0.10.1"
+dicom-encoding = "0.10.1"
+dicom-transfer-syntax-registry = "0.10.1"
 sha2 = "0.10"
 quick-xml = "0.37"
 regex = "1"

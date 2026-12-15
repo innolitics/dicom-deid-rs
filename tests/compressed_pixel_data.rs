@@ -1,4 +1,5 @@
-use dicom_core::value::Value;
+use dicom_core::value::{PixelFragmentSequence, Value};
+use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::open_file;
 
@@ -48,6 +49,36 @@ fn r4_7_decompress_rle_lossless() {
         "at least 63 of 64 pixels should be 255 (white), got {}/64",
         white_count
     );
+}
+
+/// Requirement r-4-7: decompressed RLE pixels must keep their positions, or
+/// masks land in the wrong place. The 8x8 fixture is a uniform image, so it
+/// cannot reveal a shift; this uses a distinct value for every pixel.
+#[test]
+fn r4_7_rle_lossless_preserves_pixel_positions() {
+    let mut obj =
+        open_file("tests/fixtures/rle_lossless_8x8.dcm").expect("should open RLE fixture");
+    let pixels: Vec<u8> = (0..64).collect();
+
+    // One RLE segment: a 64-byte header, then a single literal run
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&64u32.to_le_bytes());
+    frame.resize(64, 0);
+    frame.push(63);
+    frame.extend_from_slice(&pixels);
+    frame.push(0x80);
+    obj.put(DataElement::new(
+        tags::PIXEL_DATA,
+        VR::OB,
+        PixelFragmentSequence::new(vec![0u32], vec![frame]),
+    ));
+
+    decompress_pixel_data(&mut obj).expect("decompression should succeed");
+
+    let elem = obj.element(tags::PIXEL_DATA).unwrap();
+    let bytes = elem.value().to_bytes().expect("should read pixel bytes");
+    assert_eq!(&bytes[..64], pixels.as_slice());
 }
 
 /// Requirement r-4-7 + r-4-8: decompress then apply pixel mask
