@@ -7,15 +7,17 @@ use crate::pixel;
 use crate::recipe::Recipe;
 use dicom_core::dictionary::{DataDictionary as _, DataDictionaryEntry as _};
 use dicom_object::InMemDicomObject;
+use hmac::{Hmac, Mac};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-
+type HmacSha256 = Hmac<Sha256>;
 /// Configuration for the de-identification pipeline.
 pub struct DeidConfig {
     pub input_dir: PathBuf,
@@ -176,7 +178,27 @@ fn build_output_path(output_dir: &Path, obj: &InMemDicomObject) -> PathBuf {
     };
     output_dir.join(study_dir).join(ser_part).join(file_name)
 }
-
+/// Per-patient date shift in days, or `None` to leave the recipe variables
+/// untouched (so `JITTER … var:DATEINC` behaves exactly as before).
+/// Returns `Some` only when a non-empty `DATESHIFT_KEY` variable is set and the
+/// file has a non-blank original PatientID. The shift is
+/// HMAC-SHA256(key, PatientID) mapped into -365..=-1, so every file for a
+/// patient shifts by the same amount and different patients are assigned
+/// shifts independently.
+fn patient_shift_days(obj: &InMemDicomObject, variables: &HashMap<String, String>) -> Option<i64> {
+    let key = variables.get("DATESHIFT_KEY").filter(|k| !k.is_empty())?;
+    let pid = obj
+        .element(dicom_dictionary_std::tags::PATIENT_ID)
+        .ok()
+        .and_then(|e| e.value().to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any length key");
+    mac.update(pid.as_bytes());
+    let h = mac.finalize().into_bytes();
+    let n = u64::from_be_bytes(h[..8].try_into().expect("8 bytes"));
+    Some(-(1 + (n % 365) as i64)) // negative offset to shift dates back
+}
 /// Read the `DATEINC` recipe variable as a signed day offset.
 ///
 /// Used to parameterize `jitter_timestamp_array` so it shifts dates by the
@@ -353,6 +375,15 @@ impl DeidPipeline {
 
         // Snapshot tags before de-identification
         let pre = extract_tags(&obj, AUDIT_TAGS);
+        let file_vars: Cow<HashMap<String, String>> =
+            match patient_shift_days(&obj, &self.config.variables) {
+                Some(shift) => {
+                    let mut vars = self.config.variables.clone();
+                    vars.insert("DATEINC".into(), shift.to_string());
+                    Cow::Owned(vars)
+                }
+                None => Cow::Borrowed(&self.config.variables),
+            };
 
         // Pixel de-identification
         let regions = self.filter_index.get_graylist_regions(&obj);
@@ -364,7 +395,7 @@ impl DeidPipeline {
         // Metadata de-identification
         metadata::apply_header_actions(
             &self.recipe.header,
-            &self.config.variables,
+            &file_vars,
             &self.config.functions,
             &mut obj,
         )?;
