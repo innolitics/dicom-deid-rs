@@ -24,6 +24,9 @@ fn print_usage(program: &str) {
     eprintln!("  --keep-private-tags           Preserve private tags (odd-numbered groups)");
     eprintln!("  --remove-unspecified-elements  Remove tags not targeted by any recipe action");
     eprintln!();
+    eprintln!("Environment:");
+    eprintln!("  DEID_DATESHIFT_KEY            Secret key; enables a per-patient date shift");
+    eprintln!();
     eprintln!("translate-ctp options:");
     eprintln!("  --pixel PATH           CTP pixel anonymizer script");
     eprintln!("  --filter PATH          CTP filter script (whitelist)");
@@ -94,6 +97,15 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    // The per-patient date-shift key is read from the environment rather than
+    // --var so it never appears in command lines or logs.
+    if let Some(key) = env::var("DEID_DATESHIFT_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+    {
+        variables.insert("DATESHIFT_KEY".into(), key);
     }
 
     let mut functions = HashMap::new();
